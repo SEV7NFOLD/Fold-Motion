@@ -13,7 +13,7 @@ import { transitionProject } from '../orchestrator/project-state.mjs';
 import { handleStoryboardRequest } from '../routes/storyboard.mjs';
 
 import { resolveBrandAssets } from '../production/brand-assets.mjs';
-import { loadStoredAssets, publicAuthConfig, requireUser, storeFilm, FILM_BUCKET } from './supabase-server.mjs';
+import { automationKeyMatches, loadStoredAssets, publicAuthConfig, requireUser, storeFilm, FILM_BUCKET } from './supabase-server.mjs';
 import { checkBrowserRenderer } from '../browser/render-browser.mjs';
 import { cleanApiKey, findEnvFile, maskKey, saveGeminiKey } from './env-file.mjs';
 import { fileURLToPath } from 'node:url';
@@ -207,6 +207,90 @@ async function runNodeScript(script, args, cwd, { label, timeoutMs = DEFAULT_REN
 function renderTimeoutMs() {
   const value = Number(process.env.RENDER_TIMEOUT_MS);
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_RENDER_TIMEOUT_MS;
+}
+
+/**
+ * POST /api/automation/film: one call for automation tools (Make, Zapier, cron).
+ * Writes the storyboard, compiles it, and queues the render, then answers with a job id to
+ * poll at GET /api/render/jobs/:id. Needs the x-automation-key header (AUTOMATION_API_KEY).
+ * Accepts JSON or form-encoded fields: brief (required), duration, format
+ * (vertical, landscape, square), primaryColor, accentColor.
+ */
+const AUTOMATION_FORMATS = {
+  vertical: { width: 720, height: 1280 },
+  landscape: { width: 1280, height: 720 },
+  square: { width: 960, height: 960 },
+};
+
+async function readAutomationBody(request) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    bytes += chunk.length;
+    if (bytes > MAX_GENERATE_BODY_BYTES) throw new Error('Request body exceeds the 1 MiB limit.');
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  const type = String(request.headers['content-type'] || '').toLowerCase();
+  if (type.startsWith('application/x-www-form-urlencoded')) return Object.fromEntries(new URLSearchParams(text));
+  return JSON.parse(text);
+}
+
+async function handleAutomationFilmRequest(request, response, root) {
+  if (request.method !== 'POST') {
+    response.writeHead(405, { Allow: 'POST' }).end();
+    return;
+  }
+  if (!automationKeyMatches(request.headers)) {
+    sendJson(response, 401, { success: false, error: 'A valid x-automation-key header is required.' });
+    return;
+  }
+  let body;
+  try {
+    body = await readAutomationBody(request);
+  } catch (error) {
+    sendJson(response, 400, { success: false, error: error.message || 'Request body could not be read.' });
+    return;
+  }
+  const brief = typeof body?.brief === 'string' ? body.brief.trim() : '';
+  if (!brief) {
+    sendJson(response, 400, { success: false, error: 'A "brief" text is required.' });
+    return;
+  }
+  const shape = AUTOMATION_FORMATS[body.format] ?? AUTOMATION_FORMATS.vertical;
+  const context = {
+    ...DEFAULT_SCENE_CONTEXT,
+    ...shape,
+    ...(typeof body.primaryColor === 'string' && /^#[0-9a-f]{6}$/i.test(body.primaryColor) ? { primaryColor: body.primaryColor } : {}),
+    ...(typeof body.accentColor === 'string' && /^#[0-9a-f]{6}$/i.test(body.accentColor) ? { accentColor: body.accentColor } : {}),
+  };
+  const seconds = Number(body.duration);
+  const prompt = Number.isFinite(seconds) && seconds >= 6 && seconds <= 60 ? `${brief}\n\nTarget length: about ${Math.round(seconds)} seconds.` : brief;
+  try {
+    const apiKeys = getGeminiKeyPool();
+    const plan = await generateProductionAction({ action: 'storyboard', prompt, context, apiKeys });
+    const built = await generateProductionAction({ action: 'compile', storyboard: plan.storyboard, context, apiKeys });
+    const timelineCheck = validateTimeline(built.timeline);
+    if (!timelineCheck.valid) throw new Error(`Timeline validation failed: ${timelineCheck.errors.join(' ')}`);
+    const job = enqueueRender({
+      body: { timeline: built.timeline, storyboard: plan.storyboard, acceptance: plan.acceptance, context, async: true },
+      fold: { required: false, user: null, config: null, automation: true },
+      projectRoot: path.resolve(root, '..'),
+    });
+    sendJson(response, 202, {
+      success: true,
+      jobId: job.id,
+      status: job.status,
+      title: plan.storyboard.title,
+      shots: plan.storyboard.shots.length,
+      width: built.timeline.width,
+      height: built.timeline.height,
+      durationInSeconds: built.timeline.durationInSeconds,
+      storyboardProvider: plan.provider,
+    });
+  } catch (error) {
+    sendJson(response, 500, { success: false, error: error.message });
+  }
 }
 
 async function handleRenderRequest(request, response, root) {
@@ -547,6 +631,10 @@ export async function createStaticServer({ root, host = '127.0.0.1', port = 0 })
           return;
         }
         request.fold = auth;
+      }
+      if (pathname === '/api/automation/film') {
+        await handleAutomationFilmRequest(request, response, resolvedRoot);
+        return;
       }
       if (pathname === '/api/storyboard') {
         await handleStoryboardRequest(request, response);
