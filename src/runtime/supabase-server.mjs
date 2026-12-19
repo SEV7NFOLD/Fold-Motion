@@ -10,6 +10,8 @@
  * ever reads or writes files inside that user's own folder.
  */
 
+import { timingSafeEqual } from 'node:crypto';
+
 export const FILM_BUCKET = 'films';
 export const BRAND_BUCKET = 'brand-assets';
 export const FILM_LINK_SECONDS = 7 * 24 * 60 * 60;
@@ -70,11 +72,26 @@ export function bearerToken(headers = {}) {
   return match ? match[1].trim() : '';
 }
 
+/** True when the request carries the server's AUTOMATION_API_KEY in x-automation-key. */
+export function automationKeyMatches(headers = {}, env = process.env) {
+  const expected = String(env.AUTOMATION_API_KEY || '').trim();
+  if (expected.length < 24) return false;
+  const sent = String(headers['x-automation-key'] || headers['X-Automation-Key'] || '').trim();
+  const a = Buffer.from(sent);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /**
  * The user behind a request when Supabase is configured. Returns
  * { required: false } when it isn't, { user } when signed in, { error } otherwise.
  */
 export async function requireUser(headers, { env = process.env, fetchImpl = fetch } = {}) {
+  // Automation access: a caller such as Make can skip the email sign-in by sending the
+  // secret in an x-automation-key header. It only works when AUTOMATION_API_KEY is set on
+  // the server (at least 24 characters). The request then runs like a local, signed-out
+  // one: no per-user storage, films stay on the server's disk.
+  if (automationKeyMatches(headers, env)) return { required: false, user: null, config: null, automation: true };
   const config = supabaseConfig(env);
   if (!config) return { required: false, user: null, config: null };
   const user = await verifyUser(config, bearerToken(headers), fetchImpl);
